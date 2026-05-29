@@ -41,12 +41,23 @@ import imagehash
 OCR_API_KEY = os.environ.get("OCR_SPACE_API_KEY", "helloworld")
 OCR_API_URL = "https://api.ocr.space/parse/image"
 OCR_MIN_MATCH_SCORE = 8     # الحد الأدنى لتأكيد التطابق من النص
-OCR_TIMEOUT_SECONDS = 12
+OCR_TIMEOUT_SECONDS = 5     # وقت قصير حتى لو OCR بطيء، لا يعلّق السيرفر
+OCR_CONNECT_TIMEOUT = 3     # وقت أقصر لمحاولة الاتصال الأولي
+
+# نُعطّل OCR لو المفتاح هو الافتراضي البطيء "helloworld" + متغيّر بيئة لفرض ذلك
+OCR_DISABLED = os.environ.get("DISABLE_OCR", "").lower() in ("1", "true", "yes")
 
 
 def extract_text_from_image(image_pil):
     """يستخرج النص من الصورة باستخدام OCR.space API.
-    يدعم العربية والإنجليزية معاً. يُرجع نصاً فارغاً عند الفشل."""
+    يدعم العربية والإنجليزية معاً. يُرجع نصاً فارغاً عند الفشل أو الإيقاف.
+    
+    🆕 v7: timeout قصير (٥ ثوان قصوى) لمنع تعليق السيرفر.
+    """
+    # ١) لو OCR مُعطّل صراحة، نعود فوراً
+    if OCR_DISABLED:
+        return ""
+    
     try:
         # نُصغّر الصورة لتوفير الباندويث وتسريع OCR
         img = image_pil
@@ -60,18 +71,22 @@ def extract_text_from_image(image_pil):
         img.save(buf, format='JPEG', quality=80)
         buf.seek(0)
 
+        # 🆕 timeout مُجزأ: (connect=٣ث، read=٥ث) — كل واحد منفصل
         response = requests.post(
             OCR_API_URL,
             files={"image.jpg": ("image.jpg", buf.getvalue(), "image/jpeg")},
             data={
                 "apikey": OCR_API_KEY,
-                "language": "ara",       # يدعم العربي + اللاتيني
-                "OCREngine": 2,          # المحرك الأحدث، يدعم العربي بدقة عالية
+                "language": "ara",       # العربية + الأرقام اللاتينية
+                # 🔧 إصلاح v8: المحرك ١ هو الوحيد الذي يدعم لغة "ara".
+                # المحرك ٢ يكتشف اللاتيني تلقائياً ويرفض parameter language=ara
+                # فيعطي خطأ "E201: Value for parameter 'language' is invalid".
+                "OCREngine": 1,
                 "isOverlayRequired": False,
                 "detectOrientation": True,
                 "scale": True,
             },
-            timeout=OCR_TIMEOUT_SECONDS,
+            timeout=(OCR_CONNECT_TIMEOUT, OCR_TIMEOUT_SECONDS),
         )
         result = response.json()
         if result.get("IsErroredOnProcessing"):
@@ -81,8 +96,8 @@ def extract_text_from_image(image_pil):
         if not parsed:
             return ""
         return (parsed[0].get("ParsedText") or "").strip()
-    except requests.Timeout:
-        print(f"⚠️ OCR timeout (تجاوز {OCR_TIMEOUT_SECONDS} ثانية)")
+    except (requests.Timeout, requests.ConnectionError) as e:
+        print(f"⚠️ OCR timeout/connect ({type(e).__name__}) — سنتجاوزه ونستخدم pHash")
         return ""
     except Exception as e:
         print(f"⚠️ OCR exception: {e}")
@@ -171,6 +186,27 @@ print(f"✅ المرشد جاهز! ({len(ITEMS)} قطعة، {guide.matrix.shape[
 
 # ─── بناء فهرس الصور لميزة التعرف على الصور ───
 print("🖼️  جاري بناء فهرس الصور...")
+
+# 🔧 إصلاح v8: تشخيص مفصّل لمعرفة لماذا الفهرس فارغ على Render
+print(f"   📂 الـ working directory: {os.getcwd()}")
+print(f"   📂 STATIC_DIR = '{STATIC_DIR}'")
+_images_path_check = os.path.join(STATIC_DIR, "images")
+print(f"   📂 مسار الصور: '{_images_path_check}'")
+print(f"   📂 موجود؟ {os.path.isdir(_images_path_check)}")
+if os.path.isdir(_images_path_check):
+    try:
+        _files_count = len([f for f in os.listdir(_images_path_check)
+                            if os.path.isfile(os.path.join(_images_path_check, f))])
+        print(f"   📂 عدد الملفات داخل المجلد: {_files_count}")
+    except Exception as _e:
+        print(f"   ⚠️ تعذّر قراءة المجلد: {_e}")
+else:
+    print(f"   ⚠️ المجلد غير موجود! محتوى الـ working dir:")
+    try:
+        for _name in sorted(os.listdir("."))[:20]:
+            print(f"      - {_name}")
+    except Exception as _e:
+        print(f"      تعذّر القراءة: {_e}")
 
 # قائمة من (item, hashes_dict) لكل قطعة لها صورة
 # hashes_dict يحتوي على عدة بصمات: pHash, dHash, aHash, wHash
